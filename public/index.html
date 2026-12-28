@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Smart Connect</title>
+<style>
+:root{color-scheme:dark;--bg:#0c1220;--panel:#172036;--text:#eef2ff;--mute:#94a0bd;--focus:#ffc857;--live:#ff5d68;--ok:#4fd89b}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font:18px system-ui,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom))}
+main{max-width:900px;margin:auto;display:grid;gap:16px}
+header{display:flex;justify-content:space-between;align-items:center}
+h1{font-size:22px;margin:0}
+#status{color:var(--mute)}#status::before{content:"● "}
+#status.ok{color:var(--ok)}#status.live{color:var(--live)}
+input,button{font:inherit;min-height:60px;border-radius:14px;border:2px solid transparent;padding:0 20px;width:100%}
+input{background:var(--panel);color:var(--text);text-align:center}
+button{background:var(--panel);color:var(--text);font-weight:600;cursor:pointer}
+button.primary{background:var(--focus);color:#1b1400}
+button:focus-visible,input:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.row button.big{min-height:130px;font-size:22px}
+#screen{position:relative;background:#000;border-radius:14px;overflow:hidden;aspect-ratio:16/9}
+video{width:100%;height:100%;object-fit:contain}
+#unlock{position:absolute;left:10%;right:10%;bottom:12%;width:80%}
+#screen.fill{position:fixed;inset:0;z-index:9;aspect-ratio:auto;border-radius:0}
+#exit{position:absolute;top:env(safe-area-inset-top,8px);right:8px;width:auto;opacity:.7}
+#msg{color:var(--focus);margin:0;text-align:center}
+input[type=range]{padding:0;accent-color:var(--focus)}
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Smart Connect</h1><span id="status" role="status">Not connected</span></header>
+  <form id="join">
+    <p>Enter the same room password on both devices.</p>
+    <input id="pass" type="password" placeholder="Room password" minlength="6" maxlength="64" autocomplete="off" required>
+    <p><button class="primary">Connect</button></p>
+  </form>
+  <section id="room" hidden>
+    <div class="row">
+      <button class="big primary" id="share">Share My Screen</button>
+      <button class="big" id="receive">Receive Screen</button>
+    </div>
+    <p></p>
+    <div id="screen" hidden>
+      <video id="video" autoplay playsinline></video>
+      <button id="unlock" class="primary" hidden>Tap to play with sound</button>
+      <button id="exit" hidden>Exit fullscreen</button>
+    </div>
+    <div class="row" id="controls" hidden>
+      <button id="mute">Mute</button>
+      <input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
+      <button id="full">Fullscreen</button>
+    </div>
+    <p></p>
+    <button id="leave">Disconnect</button>
+  </section>
+  <p id="msg" role="alert"></p>
+</main>
+<script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+<script>
+// For Capacitor, set this to your Render URL, e.g. 'https://your-app.onrender.com'
+const SERVER = '';
+const $ = id => document.getElementById(id);
+const video = $('video');
+const socket = io(SERVER || location.origin);
+let password = '', iceServers = [], count = 0, sharer = null;
+let pc = null, sid = null, stream = null, pending = [], queue = Promise.resolve();
+
+let ac = null, gain = null, nextAt = 0;
+document.addEventListener('click', () => {
+  const C = window.AudioContext || window.webkitAudioContext;
+  if (!ac) { ac = new C(); gain = ac.createGain(); gain.connect(ac.destination); }
+  ac.resume();
+}, true);
+function playPcm(data) {
+  if (!ac || ac.state !== 'running') { say('Tap Receive Screen to hear sound.'); return; }
+  const pcm = new Int16Array(data), buf = ac.createBuffer(1, pcm.length, 48000);
+  buf.getChannelData(0).set(Float32Array.from(pcm, v => v / 32768));
+  gain.gain.value = video.muted ? 0 : video.volume;
+  if (nextAt < ac.currentTime || nextAt > ac.currentTime + 0.4) nextAt = ac.currentTime + 0.08;
+  const src = ac.createBufferSource();
+  src.buffer = buf; src.connect(gain); src.start(nextAt);
+  nextAt += buf.duration;
+}
+const say = t => $('msg').textContent = t || '';
+
+function render() {
+  const live = !!sharer && count > 1;
+  $('status').textContent = !password ? 'Not connected' : live ? 'Live sharing' : count > 1 ? 'Connected' : 'Waiting';
+  $('status').className = live ? 'live' : count > 1 ? 'ok' : '';
+  $('share').textContent = stream ? 'Stop Sharing' : 'Share My Screen';
+}
+
+function join() {
+  socket.emit('join', $('pass').value, res => {
+    if (res.error) { say(res.error); if (password) setTimeout(join, 3000); return; }
+    password = $('pass').value;
+    iceServers = res.iceServers;
+    $('join').hidden = true; $('room').hidden = false; say();
+    if (stream) socket.emit('share', true);
+    render();
+  });
+}
+$('join').onsubmit = e => { e.preventDefault(); join(); };
+socket.on('connect', () => { if (password) join(); });
+socket.on('disconnect', () => { closePeer(); count = 0; sharer = null; render(); say('Connection lost. Reconnecting…'); });
+socket.on('connect_error', () => say('Cannot reach the server. A sleeping server can take a minute to wake.'));
+
+socket.on('room', r => {
+  const joined = r.count > count, changed = r.sharer !== sharer;
+  count = r.count; sharer = r.sharer;
+  if (stream && sharer && sharer !== socket.id) stopSharing(false);
+  if (stream && sharer === socket.id && count > 1 && (changed || joined)) offer();
+  if (!stream && (!sharer || count < 2)) closePeer();
+  render();
+});
+
+function closePeer() {
+  if (pc) pc.close();
+  pc = null; sid = null; pending = [];
+  if (!stream) { video.srcObject = null; $('unlock').hidden = true; }
+}
+
+function newPeer(id) {
+  closePeer();
+  sid = id;
+  const p = pc = new RTCPeerConnection({ iceServers });
+  p.ondatachannel = e => {
+    e.channel.binaryType = 'arraybuffer';
+    e.channel.onmessage = m => p === pc && playPcm(m.data);
+  };
+  p.onicecandidate = e => e.candidate && socket.emit('signal', { sid: id, candidate: e.candidate });
+  p.ontrack = e => { if (video.srcObject !== e.streams[0]) { video.srcObject = e.streams[0]; showScreen(); play(); } };
+  p.onconnectionstatechange = () => {
+    if (p !== pc) return;
+    if (p.connectionState === 'connected') say();
+    if (p.connectionState === 'failed') say('Devices could not connect directly. Try the same Wi-Fi, or add a TURN server.');
+  };
+  return p;
+}
+
+async function offer() {
+  const p = newPeer(Math.random().toString(36).slice(2));
+  stream.getTracks().forEach(t => p.addTrack(t, stream));
+  await p.setLocalDescription(await p.createOffer());
+  if (p === pc) socket.emit('signal', { sid, description: p.localDescription });
+}
+
+// Handle signals one at a time so ICE never races the offer or answer.
+socket.on('signal', d => queue = queue.then(async () => {
+  if (d.description?.type === 'offer') {
+    if (stream) return;
+    const p = newPeer(d.sid);
+    await p.setRemoteDescription(d.description);
+    await p.setLocalDescription(await p.createAnswer());
+    socket.emit('signal', { sid: d.sid, description: p.localDescription });
+  } else if (!pc || d.sid !== sid) return;
+  else if (d.description) await pc.setRemoteDescription(d.description);
+  else pending.push(d.candidate);
+  if (pc?.remoteDescription) for (const c of pending.splice(0)) await pc.addIceCandidate(c);
+}).catch(e => say('Connection error: ' + e.message)));
+
+async function startSharing() {
+  if (!navigator.mediaDevices?.getDisplayMedia)
+    return say('This browser cannot capture the screen (iPhone, iPad and Android). This device can receive. Share from a Windows or Mac computer.');
+  try {
+    const s = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 30 } },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      systemAudio: 'include'
+    });
+    closePeer();
+    stream = s;
+    s.getVideoTracks()[0].contentHint = 'motion';
+    s.getVideoTracks()[0].onended = () => stopSharing(true);
+    video.srcObject = null; $('screen').hidden = $('controls').hidden = true;
+    say(s.getAudioTracks().length ? 'Sharing screen and audio.' :
+      'Sharing without sound. In Chrome or Edge, share a tab (or the entire screen on Windows) and turn on "Share audio".');
+    socket.emit('share', true);
+    render();
+  } catch (e) {
+    say(e.name === 'NotAllowedError' ? 'Sharing was cancelled or blocked.' : 'Could not share: ' + e.message);
+  }
+}
+function stopSharing(tell) {
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  closePeer();
+  if (tell) socket.emit('share', false);
+  say(); render();
+}
+$('share').onclick = () => stream ? stopSharing(true) : startSharing();
+
+function showScreen() { $('screen').hidden = $('controls').hidden = false; }
+function play() {
+  video.play().then(() => $('unlock').hidden = !video.muted)
+    .catch(() => { $('unlock').hidden = false; });
+}
+$('receive').onclick = () => {
+  if (stream) stopSharing(true);
+  showScreen();
+  video.muted = false; $('mute').textContent = 'Mute';
+  if (video.srcObject) play(); else say('Ready. Start sharing on the other device.');
+};
+$('unlock').onclick = () => { video.muted = false; $('mute').textContent = 'Mute'; play(); };
+$('mute').onclick = () => { video.muted = !video.muted; $('mute').textContent = video.muted ? 'Unmute' : 'Mute'; };
+$('volume').oninput = e => video.volume = e.target.value; // iOS uses the hardware buttons
+
+function fill(on) { $('screen').classList.toggle('fill', on); $('exit').hidden = !on; }
+$('full').onclick = () => {
+  const box = $('screen');
+  if (box.requestFullscreen) box.requestFullscreen().catch(() => fill(true));
+  else if (video.webkitEnterFullscreen && video.readyState) video.webkitEnterFullscreen();
+  else fill(true);
+};
+$('exit').onclick = () => fill(false);
+
+$('leave').onclick = () => {
+  if (stream) stopSharing(true);
+  socket.emit('leave');
+  password = ''; count = 0; sharer = null; closePeer(); fill(false);
+  $('join').hidden = false; $('room').hidden = $('screen').hidden = $('controls').hidden = true;
+  say(); render();
+};
+</script>
+</body>
+</html>
