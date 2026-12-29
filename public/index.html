@@ -20,11 +20,14 @@ button.primary{background:var(--focus);color:#1b1400}
 button:focus-visible,input:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
 .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
 .row button.big{min-height:130px;font-size:22px}
-#screen{position:relative;background:#000;border-radius:14px;overflow:hidden;aspect-ratio:16/9}
+#screen{position:relative;width:100%;max-height:70vh;background:#000;border-radius:14px;overflow:hidden;aspect-ratio:16/9}
 video{width:100%;height:100%;object-fit:contain}
 #unlock{position:absolute;left:10%;right:10%;bottom:12%;width:80%}
 #screen.fill{position:fixed;inset:0;z-index:9;aspect-ratio:auto;border-radius:0}
 #exit{position:absolute;top:env(safe-area-inset-top,8px);right:8px;width:auto;opacity:.7}
+#screen:fullscreen,#screen.fill{max-height:none;width:100%;height:100%;aspect-ratio:auto;border-radius:0}
+#screen.cover video{object-fit:cover}
+#fit{position:absolute;top:max(8px,env(safe-area-inset-top));left:8px;width:auto;min-height:44px;opacity:.6}
 #msg{color:var(--focus);margin:0;text-align:center}
 input[type=range]{padding:0;accent-color:var(--focus)}
 </style>
@@ -46,6 +49,7 @@ input[type=range]{padding:0;accent-color:var(--focus)}
     <div id="screen" hidden>
       <video id="video" autoplay playsinline></video>
       <button id="unlock" class="primary" hidden>Tap to play with sound</button>
+      <button id="fit" type="button" hidden>Fill</button>
       <button id="exit" hidden>Exit fullscreen</button>
     </div>
     <div class="row" id="controls" hidden>
@@ -97,12 +101,14 @@ function join() {
   socket.emit('join', $('pass').value, res => {
     if (res.error) { say(res.error); if (password) setTimeout(join, 3000); return; }
     password = $('pass').value;
+    try { localStorage.setItem('sc-pass', password); localStorage.setItem('sc-url', SERVER || location.origin); } catch {}
     iceServers = res.iceServers;
     $('join').hidden = true; $('room').hidden = false; say();
     if (stream) socket.emit('share', true);
     render();
   });
 }
+try { $('pass').value = localStorage.getItem('sc-pass') || ''; } catch {}
 $('join').onsubmit = e => { e.preventDefault(); join(); };
 socket.on('connect', () => { if (password) join(); });
 socket.on('disconnect', () => { closePeer(); count = 0; sharer = null; render(); say('Connection lost. Reconnecting…'); });
@@ -208,7 +214,21 @@ $('unlock').onclick = () => { video.muted = false; $('mute').textContent = 'Mute
 $('mute').onclick = () => { video.muted = !video.muted; $('mute').textContent = video.muted ? 'Unmute' : 'Mute'; };
 $('volume').oninput = e => video.volume = e.target.value; // iOS uses the hardware buttons
 
-function fill(on) { $('screen').classList.toggle('fill', on); $('exit').hidden = !on; }
+function fill(on) { $('screen').classList.toggle('fill', on); $('exit').hidden = !on; big(); }
+function big() {
+  const on = document.fullscreenElement === $('screen') || $('screen').classList.contains('fill');
+  $('fit').hidden = !on;
+  if (!on) { $('screen').classList.remove('cover'); $('fit').textContent = 'Fill'; }
+}
+document.addEventListener('fullscreenchange', big);
+document.addEventListener('keydown', e => e.key === 'Escape' && fill(false));
+$('fit').onclick = () => $('fit').textContent = $('screen').classList.toggle('cover') ? 'Fit' : 'Fill';
+$('screen').ondblclick = e => {
+  if (e.target.tagName === 'BUTTON') return;
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if ($('screen').classList.contains('fill')) fill(false);
+  else $('full').onclick();
+};
 $('full').onclick = () => {
   const box = $('screen');
   if (box.requestFullscreen) box.requestFullscreen().catch(() => fill(true));
