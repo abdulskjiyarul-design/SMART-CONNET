@@ -138,7 +138,7 @@ function newPeer(id) {
     e.channel.onmessage = m => p === pc && playPcm(m.data);
   };
   p.onicecandidate = e => e.candidate && socket.emit('signal', { sid: id, candidate: e.candidate });
-  p.ontrack = e => { if (video.srcObject !== e.streams[0]) { video.srcObject = e.streams[0]; showScreen(); play(); } };
+  p.ontrack = e => { try { e.receiver.jitterBufferTarget = 0; e.receiver.playoutDelayHint = 0; } catch {} if (video.srcObject !== e.streams[0]) { video.srcObject = e.streams[0]; showScreen(); play(); } };
   p.onconnectionstatechange = () => {
     if (p !== pc) return;
     if (p.connectionState === 'connected') say();
